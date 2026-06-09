@@ -1,0 +1,12 @@
+FROM debian:bookworm-slim
+
+RUN apt-get update && \
+    apt-get install -y --no-install-recommends \
+    pgpool2 \
+    postgresql-client \
+    && rm -rf /var/lib/apt/lists/*
+
+RUN mkdir -p /var/run/pgpool /var/log/pgpool && \
+    chmod 777 /var/run/pgpool /var/log/pgpool
+
+EXPOSE 9999 9898

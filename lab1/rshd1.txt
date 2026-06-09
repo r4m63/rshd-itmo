@@ -1,0 +1,177 @@
+вариант: 409659
+
+ssh -J s409659@helios.cs.ifmo.ru:2222 postgres1@pg126
+
+ssh pg
+ssh postgres1@pg126
+eA7ywHwM
+
+
+
+eval "$(ssh-agent -s)"
+ssh-add ~/.ssh/pg_key
+ssh-add -l
+
+echo $SSH_AUTH_SOCK
+
+ssh pg
+
+
+
+
+
+
+----------------------------------------------------------------
+ЭТАП1
+----------------------------------------------------------------
+mkdir -p $HOME/avr4
+export PGDATA=$HOME/avr4
+initdb
+
+----------------------------------------------------------------
+ЭТАП2
+----------------------------------------------------------------
+cat > "$HOME/avr4/postgresql.conf" <<'EOF'
+listen_addresses = '*'                  
+port = 9659                             
+max_connections = 20                    # Максимум одновременных подключений
+
+shared_buffers = 128MB                  # Кэш страниц PostgreSQL в RAM (основной буфер БД)
+temp_buffers = 8MB                      # Буферы для временных таблиц на одно соединение
+work_mem = 4MB                          # Память на одну операцию сортировки/хэша
+effective_cache_size = 512MB            # Оценка доступного кэша ОС + PostgreSQL
+
+fsync = on                              # Гарантировать сброс данных на диск
+checkpoint_timeout = 15min              # Интервал между checkpoint (максимум)
+commit_delay = 0                        # Не задерживать COMMIT в ожидании групповой записи WAL
+
+logging_collector = on                  # Включить сбор логов в файлы
+log_directory = 'log'                   # Папка для логов относительно PGDATA
+log_filename = 'postgresql-%Y-%m-%d.log' # Имя лог-файла с датой
+log_destination = 'stderr'              # Источник логов: stderr collector перенаправит в файлы
+log_min_messages = notice               # Минимальный уровень сообщений для записи в лог
+log_disconnections = on                 # Логировать отключения клиентов
+log_duration = on                       # Логировать длительность каждого выполненного запроса
+
+lc_messages = 'ru_RU.UTF-8'             # Язык системных сообщений PostgreSQL
+lc_monetary = 'ru_RU.UTF-8'             # Формат денежных значений
+lc_numeric = 'ru_RU.UTF-8'              # Формат чисел
+lc_time = 'ru_RU.UTF-8'                 # Формат дат/времени
+default_text_search_config = 'pg_catalog.russian' # Русская конфигурация полнотекстового поиска по умолчанию
+EOF
+----------------------------------------------------------------
+cat > $HOME/avr4/pg_hba.conf <<EOF
+# TYPE  DATABASE        USER            ADDRESS                 METHOD
+local   all             all                                     peer
+host    all             all             0.0.0.0/0               scram-sha-256
+host    all             all             ::/0                    scram-sha-256
+EOF
+----------------------------------------------------------------
+
+export PGDATA=$HOME/avr4
+pg_ctl start
+
+----------------------------------------------------------------
+ЭТАП3
+----------------------------------------------------------------
+
+mkdir -p $HOME/kty8
+
+psql -p 9659 -d postgres
+
+CREATE TABLESPACE new_ts LOCATION '/var/db/postgres1/kty8';
+ALTER DATABASE template1 SET TABLESPACE new_ts;
+CREATE DATABASE fakebrownroad TEMPLATE template0;
+CREATE ROLE data_filler WITH LOGIN PASSWORD 'pass123';
+GRANT CONNECT ON DATABASE fakebrownroad TO data_filler;
+GRANT CREATE ON SCHEMA public TO data_filler;
+GRANT USAGE, CREATE ON SCHEMA public TO data_filler;
+GRANT ALL PRIVILEGES ON DATABASE fakebrownroad TO data_filler;
+GRANT CREATE ON TABLESPACE new_ts TO data_filler;
+
+\q
+
+psql -p 9659 -d fakebrownroad
+
+GRANT USAGE, CREATE ON SCHEMA public TO data_filler;
+
+\q
+
+pgbench -i -s 5 --index-tablespace=new_ts -U data_filler -h localhost -p 9659 fakebrownroad
+pass123
+
+psql -p 9659 -d fakebrownroad
+
+\db+
+
+SELECT 
+    c.relname AS object_name,
+    CASE c.relkind 
+        WHEN 'r' THEN 'table' 
+        WHEN 'i' THEN 'index' 
+        ELSE c.relkind::text 
+    END AS type,
+    COALESCE(t.spcname, 'pg_default') AS tablespace_name
+FROM pg_class c
+LEFT JOIN pg_tablespace t ON c.reltablespace = t.oid
+WHERE c.relname LIKE 'pgbench_%' -- фильтр, чтобы показать только наши данные
+ORDER BY tablespace_name, object_name;
+
+SELECT datname, pg_tablespace.spcname 
+FROM pg_database 
+JOIN pg_tablespace ON pg_database.dattablespace = pg_tablespace.oid
+WHERE datname = 'template1';
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+AUTOCOMMIT
+COMMIT -> сброс в WAL
+
+
+
+
+
+
+
+
+
+
+
+----------------------------------------------------------------
+
+
+
+
+
+
+
+
+
+
+
+
+
+

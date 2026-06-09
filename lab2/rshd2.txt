@@ -1,0 +1,352 @@
+вариант: 309659
+
+ssh postgres1@pg126
+ssh pg
+eA7ywHwM
+
+ssh postgres1@pg133
+ssh pg2
+sXVosQ55
+
+
+eval "$(ssh-agent -s)"
+ssh-add ~/.ssh/id_ed25519_pgarchive
+ssh-add -l
+
+
+
+
+
+WAL на основном сервере архивировать
+
+mkdir -p "$HOME/wal_archive"
+chmod 700 "$HOME/wal_archive"
+
+wal_level = replica
+archive_mode = on
+archive_command = 'test ! -f /var/db/postgres1/wal_archive/%f && cp %p /var/db/postgres1/wal_archive/%f'
+  -f — существует ли обычный файл
+  ! — отрицание
+  Если файла нет — команда считается успешной.
+  Если файл уже есть — проверка вернет false.
+
+max_wal_senders = 3
+archive_timeout = 60s
+
+
+rsync -av --ignore-existing "$HOME/wal_archive/" postgres1@pg133:/var/db/postgres1/wal_backup/
+crontab -e
+* * * * * /usr/bin/rsync -a --ignore-existing /var/db/postgres1/wal_archive/ postgres1@pg133:/var/db/postgres1/wal_backup/ >/dev/null 2>&1
+
+
+----------------------------------------------------------------
+ЭТАП1
+----------------------------------------------------------------
+pg133:
+
+mkdir -p "$HOME/base_backup"
+mkdir -p "$HOME/wal_backup"
+mkdir -p "$HOME/ts_kty8_backup"
+
+----------------------------------------------------------------
+pg126:
+
+cat >> "$HOME/avr4/postgresql.conf" <<'EOF'
+wal_level = replica
+archive_mode = on
+archive_command = '/usr/bin/scp -i /var/db/postgres1/.ssh/id_ed25519_pgarchive -o BatchMode=yes %p postgres1@pg133:/var/db/postgres1/wal_backup/%f'
+max_wal_senders = 3
+archive_timeout = 60s
+EOF
+----------------------------------------------------------------
+psql -p 9659 -d postgres -c "SHOW wal_level;"
+psql -p 9659 -d postgres -c "SHOW archive_mode;"
+psql -p 9659 -d postgres -c "SHOW archive_command;"
+psql -p 9659 -d postgres -c "SHOW max_wal_senders;"
+psql -p 9659 -d postgres -c "SHOW archive_timeout;"
+psql -p 9659 -d postgres -c "CREATE ROLE backup_role WITH LOGIN REPLICATION PASSWORD 'backup_pass';"
+----------------------------------------------------------------
+cat >> "$HOME/avr4/pg_hba.conf" <<'EOF'
+host    replication     backup_role     0.0.0.0/0               scram-sha-256
+host    replication     backup_role     ::/0                    scram-sha-256
+EOF
+
+pg_ctl -D "$HOME/avr4" restart
+----------------------------------------------------------------
+rm -rf /tmp/pg_basebackup_lab2
+rm -rf /tmp/pg_tblspc_kty8
+mkdir -p /tmp/pg_tblspc_kty8
+
+export PGPASSWORD='backup_pass'
+
+pg_basebackup \
+  -h 127.0.0.1 \
+  -p 9659 \
+  -U backup_role \
+  -D /tmp/pg_basebackup_lab2 \
+  -Fp \
+  -Xs \
+  -P \
+  -T /var/db/postgres1/kty8=/tmp/pg_tblspc_kty8
+
+rsync -av --delete /tmp/pg_basebackup_lab2/ postgres1@pg133:/var/db/postgres1/base_backup/
+rsync -av --delete /tmp/pg_tblspc_kty8/ postgres1@pg133:/var/db/postgres1/ts_kty8_backup/
+
+pg133:
+
+ls -lah /var/db/postgres1/base_backup/
+ls -lah /var/db/postgres1/ts_kty8_backup/
+
+
+Проверить, что WAL реально архивируются
+
+pg126:
+psql -p 9659 -d fakebrownroad -c "INSERT INTO pgbench_history(tid, bid, aid, delta, mtime, filler) VALUES (1, 1, 1, 100, now(), repeat('x', 22));"
+psql -p 9659 -d fakebrownroad -c "CHECKPOINT;"
+psql -p 9659 -d fakebrownroad -c "SELECT pg_switch_wal();"
+psql -p 9659 -d postgres -c "SELECT archived_count, failed_count, last_archived_wal, last_archived_time, last_failed_wal, last_failed_time FROM pg_stat_archiver;"
+
+pg133:
+ls -lah /var/db/postgres1/wal_backup/
+
+
+
+
+
+
+
+
+
+
+----------------------------------------------------------------
+ЭТАП2
+----------------------------------------------------------------
+pg133:
+
+rm -rf "$HOME/avr4_restore"
+rm -rf "$HOME/kty8_restore"
+mkdir -p "$HOME/avr4_restore"
+mkdir -p "$HOME/kty8_restore"
+
+rsync -av "$HOME/base_backup/" "$HOME/avr4_restore/"
+rsync -av "$HOME/ts_kty8_backup/" "$HOME/kty8_restore/"
+
+ls -lah "$HOME/avr4_restore/pg_tblspc/"
+будет: -> /tmp/pg_tblspc_kty8
+
+TS_OID=$(ls "$HOME/avr4_restore/pg_tblspc")
+rm -f "$HOME/avr4_restore/pg_tblspc/$TS_OID"
+ln -s "$HOME/kty8_restore" "$HOME/avr4_restore/pg_tblspc/$TS_OID"
+
+ls -lah "$HOME/avr4_restore/pg_tblspc/"
+
+теперь: -> /var/db/postgres1/kty8_restore
+
+
+cat >> "$HOME/avr4_restore/postgresql.conf" <<'EOF'
+port = 9659
+restore_command = 'cp /var/db/postgres1/wal_backup/%f %p'
+recovery_target_timeline = 'latest'
+EOF
+
+touch "$HOME/avr4_restore/recovery.signal"
+
+rm -f "$HOME/avr4_restore/postmaster.pid"
+
+pg_ctl -D "$HOME/avr4_restore" -l "$HOME/avr4_restore/startup.log" start
+pg_ctl -D "$HOME/avr4_restore" status
+tail -n 100 "$HOME/avr4_restore/startup.log"
+
+psql -p 9659 -d fakebrownroad -c "SELECT count(*) FROM pgbench_accounts;"
+psql -p 9659 -d fakebrownroad -c "SELECT count(*) FROM pgbench_branches;"
+psql -p 9659 -d fakebrownroad -c "SELECT count(*) FROM pgbench_tellers;"
+psql -p 9659 -d fakebrownroad -c "SELECT count(*) FROM pgbench_history;"
+
+
+
+
+
+
+
+----------------------------------------------------------------
+ЭТАП3
+----------------------------------------------------------------
+pg126:
+
+psql -p 9659 -d fakebrownroad -c "SELECT count(*) FROM pgbench_accounts;"
+psql -p 9659 -d fakebrownroad -c "SELECT count(*) FROM pgbench_branches;"
+psql -p 9659 -d fakebrownroad -c "SELECT count(*) FROM pgbench_tellers;"
+psql -p 9659 -d fakebrownroad -c "SELECT count(*) FROM pgbench_history;"
+
+pg_ctl -D "$HOME/avr4" stop
+
+rm -rf /var/db/postgres1/kty8
+
+pg_ctl -D "$HOME/avr4" -l "$HOME/avr4/startup_after_fault.log" start
+pg_ctl -D "$HOME/avr4" status
+tail -n 100 "$HOME/avr4/startup_after_fault.log"
+
+psql -p 9659 -d fakebrownroad -c "SELECT count(*) FROM pgbench_accounts;"
+
+pg_ctl -D "$HOME/avr4" stop || true
+
+
+rm -rf "$HOME/avr4_restored"
+rm -rf "$HOME/kty8_restored"
+
+mkdir -p "$HOME/avr4_restored"
+mkdir -p "$HOME/kty8_restored"
+
+rsync -av postgres1@pg133:/var/db/postgres1/base_backup/ "$HOME/avr4_restored/"
+rsync -av postgres1@pg133:/var/db/postgres1/ts_kty8_backup/ "$HOME/kty8_restored/"
+
+ls -lah "$HOME/avr4_restored/pg_tblspc/"
+был на: -> /tmp/pg_tblspc_kty8
+
+TS_OID=$(ls "$HOME/avr4_restored/pg_tblspc")
+rm -f "$HOME/avr4_restored/pg_tblspc/$TS_OID"
+ln -s "$HOME/kty8_restored" "$HOME/avr4_restored/pg_tblspc/$TS_OID"
+
+ls -lah "$HOME/avr4_restored/pg_tblspc/"
+теперь на: -> /var/db/postgres1/kty8_restored
+
+cat >> "$HOME/avr4_restored/postgresql.conf" <<'EOF'
+port = 9659
+restore_command = 'scp postgres1@pg133:/var/db/postgres1/wal_backup/%f %p'
+recovery_target_timeline = 'latest'
+EOF
+
+touch "$HOME/avr4_restored/recovery.signal"
+rm -f "$HOME/avr4_restored/postmaster.pid"
+
+pg_ctl -D "$HOME/avr4_restored" -l "$HOME/avr4_restored/startup.log" start
+pg_ctl -D "$HOME/avr4_restored" status
+tail -n 100 "$HOME/avr4_restored/startup.log"
+
+psql -p 9659 -d fakebrownroad -c "SELECT count(*) FROM pgbench_accounts;"
+psql -p 9659 -d fakebrownroad -c "SELECT count(*) FROM pgbench_branches;"
+psql -p 9659 -d fakebrownroad -c "SELECT count(*) FROM pgbench_tellers;"
+psql -p 9659 -d fakebrownroad -c "SELECT count(*) FROM pgbench_history;"
+psql -p 9659 -d fakebrownroad -c "\dt"
+
+
+
+
+----------------------------------------------------------------
+ЭТАП4
+----------------------------------------------------------------
+pg126:
+
+psql -p 9659 -d fakebrownroad <<'SQL'
+WITH m AS (SELECT COALESCE(MAX(bid), 0) AS max_bid FROM pgbench_branches)
+INSERT INTO pgbench_branches(bid, bbalance, filler)
+SELECT max_bid + 1, 0, repeat('b', 88) FROM m
+UNION ALL
+SELECT max_bid + 2, 0, repeat('b', 88) FROM m;
+WITH m AS (SELECT COALESCE(MAX(tid), 0) AS max_tid FROM pgbench_tellers)
+INSERT INTO pgbench_tellers(tid, bid, tbalance, filler)
+SELECT max_tid + 1, 1, 0, repeat('t', 84) FROM m
+UNION ALL
+SELECT max_tid + 2, 1, 0, repeat('t', 84) FROM m;
+WITH m AS (SELECT COALESCE(MAX(aid), 0) AS max_aid FROM pgbench_accounts)
+INSERT INTO pgbench_accounts(aid, bid, abalance, filler)
+SELECT max_aid + 1, 1, 0, repeat('a', 84) FROM m
+UNION ALL
+SELECT max_aid + 2, 1, 0, repeat('a', 84) FROM m;
+INSERT INTO pgbench_history(tid, bid, aid, delta, mtime, filler) VALUES
+(1, 1, 1, 100, now(), repeat('h', 22)),
+(1, 1, 1, 200, now(), repeat('h', 22)),
+(1, 1, 1, 300, now(), repeat('h', 22));
+SQL
+
+psql -p 9659 -d fakebrownroad -c "SELECT now() AS before_delete_time;"
+
+psql -p 9659 -d fakebrownroad <<'SQL'
+SELECT 'pgbench_accounts' AS table_name, count(*) AS rows_count FROM pgbench_accounts
+UNION ALL
+SELECT 'pgbench_branches', count(*) FROM pgbench_branches
+UNION ALL
+SELECT 'pgbench_tellers', count(*) FROM pgbench_tellers
+UNION ALL
+SELECT 'pgbench_history', count(*) FROM pgbench_history;
+SQL
+
+
+pg133:
+
+export PGPASSWORD='pass123'
+
+pg_dump \
+  -h pg126 \
+  -p 9659 \
+  -U data_filler \
+  -F p \
+  --data-only \
+  --table=public.pgbench_history \
+  fakebrownroad > "$HOME/pgbench_history_before_delete.sql"
+
+unset PGPASSWORD
+
+ls -lh "$HOME/pgbench_history_before_delete.sql"
+
+
+pg126:
+
+psql -p 9659 -d fakebrownroad -c "SELECT now() AS delete_time;"
+
+psql -p 9659 -d fakebrownroad <<'SQL'
+WITH numbered AS (
+    SELECT ctid, row_number() OVER (ORDER BY ctid) AS rn
+    FROM pgbench_history
+)
+DELETE FROM pgbench_history h
+USING numbered n
+WHERE h.ctid = n.ctid
+  AND n.rn % 2 = 0;
+SQL
+
+psql -p 9659 -d fakebrownroad -c "SELECT count(*) AS pgbench_history_after_delete FROM pgbench_history;"
+psql -p 9659 -d fakebrownroad -c "SELECT * FROM pgbench_history ORDER BY mtime DESC LIMIT 10;"
+
+
+
+pg126:
+scp postgres1@pg133:/var/db/postgres1/pgbench_history_before_delete.sql /tmp/pgbench_history_before_delete.sql
+ls -lh /tmp/pgbench_history_before_delete.sql
+
+psql -p 9659 -d fakebrownroad -c "TRUNCATE TABLE pgbench_history;"
+psql -p 9659 -d fakebrownroad -f /tmp/pgbench_history_before_delete.sql
+
+psql -p 9659 -d fakebrownroad -c "SELECT count(*) AS pgbench_history_after_restore FROM pgbench_history;"
+psql -p 9659 -d fakebrownroad -c "SELECT * FROM pgbench_history ORDER BY mtime DESC LIMIT 10;"
+
+psql -p 9659 -d fakebrownroad <<'SQL'
+SELECT 'pgbench_accounts' AS table_name, count(*) AS rows_count FROM pgbench_accounts
+UNION ALL
+SELECT 'pgbench_branches', count(*) FROM pgbench_branches
+UNION ALL
+SELECT 'pgbench_tellers', count(*) FROM pgbench_tellers
+UNION ALL
+SELECT 'pgbench_history', count(*) FROM pgbench_history;
+SQL
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
